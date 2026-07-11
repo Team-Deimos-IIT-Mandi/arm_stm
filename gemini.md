@@ -6,7 +6,7 @@ Welcome to the documentation for the STM32 Robot Arm controller. This guide outl
 
 ## 1. Project Overview
 
-The project consists of FreeRTOS-based firmware running on the **STM32F407G-DISC1** board. It controls a robotic arm with 6 degrees of freedom (6 DOF) using a combination of potentiometer feedback (via ADC) and I2C magnetic encoders (AS5600 via a TCA9548A multiplexer).
+The project consists of FreeRTOS-based firmware running on the **STM32F407G-DISC1** board. It controls a robotic arm with 6 degrees of freedom (6 DOF) using I2C magnetic encoders (AS5600 via a TCA9548A multiplexer) for all joints, plus a CAN-controlled 2-jaw gripper.
 
 A host PC (or single-board computer) communicates with the STM32 via USB Virtual COM (CDC) or UART at 115200 baud, sending target setpoints and receiving real-time telemetry.
 
@@ -21,17 +21,19 @@ graph TD
         ROS[ROSTask Comm Parser]
         PID[PIDTask 50Hz Control Loop]
         MIX[Wrist Differential Mixer]
+        CAN[CAN Driver]
     end
-    subgraph Actuators [Actuators & Sensors]
-        ESPA[M1 & M2 Potentiometers]
-        ESPB[M3, Pitch, Roll, Z AS5600 Encoders]
+    subgraph Actuators & Sensors [Actuators & Sensors]
+        AS5600[M1, M2, M3, Pitch, Roll, Z AS5600 Encoders]
+        GRIP[CAN Gripper Node]
     end
     
     GUI <== USB CDC / UART 115200 ==> ROS
     ROS ==> PID
     PID ==> MIX
-    MIX ==> ESPA
-    MIX ==> ESPB
+    MIX ==> AS5600
+    PID ==> CAN
+    CAN <== CAN Bus ==> GRIP
 ```
 
 ---
@@ -128,17 +130,19 @@ All motors are speed-controlled via Hardware PWM timers and direction-controlled
 | **Roll (Wrist Roll)** | PA1 | TIM2_CH2 | PE15 |
 | **Z-Axis (Vertical Lift)** | PA2 | TIM2_CH3 | PD0 |
 
-### Sensor Feedback
-* **Analog Potentiometers (M1, M2)**:
-  * PB0 -> ADC1 Channel 8 (M1 Position Feedback)
-  * PB1 -> ADC1 Channel 9 (M2 Position Feedback)
-* **Digital AS5600 Magnetic Encoders (M3, Pitch, Roll, Z)**:
+### Sensor & Interface Feedback
+* **Digital AS5600 Magnetic Encoders (M1, M2, M3, Pitch, Roll, Z)**:
   * Communication: I2C1 Bus on pins **PB6 (SCL)** and **PB9 (SDA)**.
   * Routing: Multiplexed using a TCA9548A I2C switch.
-    * MUX Channel 0: Pitch Encoder
-    * MUX Channel 1: Roll Encoder
-    * MUX Channel 2: Z-Axis Encoder
-    * MUX Channel 5: M3 Encoder
+    * MUX Channel 0: Motor 1 (M1) Encoder
+    * MUX Channel 1: Motor 2 (M2) Encoder
+    * MUX Channel 2: Motor 3 (M3) Encoder
+    * MUX Channel 3: Pitch Encoder
+    * MUX Channel 4: Roll Encoder
+    * MUX Channel 5: Z-Axis Encoder
+* **CAN Bus Interface (ESP32-S3 Gripper Node)**:
+  * Communication: Pins **PB8 (CAN RX)** and **PD1 (CAN TX)** to CAN transceiver.
+  * Baud Rate: 500 kbit/s.
 
 ### Host Interface Connectors
 * **Virtual COM Port (USB CDC)**: Accessible via the **Micro-B USB port** (labeled "USB User" on the board). Used for sending commands and plotting telemetry.
@@ -146,29 +150,32 @@ All motors are speed-controlled via Hardware PWM timers and direction-controlled
 
 ---
 
-## 5. Serial Communication Protocol
+## 5. Serial Communication Protocol (v2)
 
-The PC and STM32 exchange data frames at a rate of 20–50Hz using little-endian binary formats. Every command packet must be exactly **31 bytes**, and every feedback packet is **54 bytes**, verified using **CRC-16/CCITT-FALSE**.
+The PC and STM32 exchange data frames at a rate of 20–50Hz using little-endian binary formats. Every command packet must be exactly **35 bytes**, and every feedback packet is **62 bytes**, verified using **CRC-16/CCITT-FALSE**.
 
-### Command Packet (Host to MCU, 31 bytes)
+### Command Packet (Host to MCU, 35 bytes)
 ```
-| Header (2 bytes) | 6 × Target Values (24 bytes) | Flags (1 byte) | Protocol Version (1 byte) | CRC-16 (2 bytes) | Footer '\n' (1 byte) |
+| Header (2 bytes) | 7 × Target Values (28 bytes) | Flags (1 byte) | Protocol Version (1 byte) | CRC-16 (2 bytes) | Footer '\n' (1 byte) |
 ```
+* **Target Values Array (motor_cmd[7])**: `[M1, M2, M3, Pitch, Roll, Z, Gripper]` (positions 0-5 in millidegrees, gripper in absolute steps).
 * **Headers**:
   * `ST`: Set Target positions (target array holds degrees × 1000).
   * `DT`: Debug/Calibration request (requests raw sensor values back).
   * `PT`: PWM Direct drive (target array contains raw PWM values from -255 to +255).
-  * `KT`: Write PID Tuning gains (target holds `[JointIndex, Kp*1000, Ki*1000, Kd*1000, 0, 0]`).
+  * `KT`: Write PID Tuning gains (target holds `[JointIndex, Kp*1000, Ki*1000, Kd*1000, 0, 0, 0]`).
   * `RT`: Read Targets (captures current resting physical state of the robot to prevent startup jumps).
 
-### Feedback Packet (MCU to Host, 54 bytes)
+### Feedback Packet (MCU to Host, 62 bytes)
 ```
-| Header "FB" (2 bytes) | 6 × Actual Positions (24 bytes) | 6 × Actual Velocities (24 bytes) | Error Flags (1 byte) | Version (1 byte) | CRC-16 (2 bytes) |
+| Header "FB" (2 bytes) | 7 × Actual Positions (28 bytes) | 7 × Actual Velocities (28 bytes) | Error Flags (1 byte) | Version (1 byte) | CRC-16 (2 bytes) |
 ```
-* **Positions**: In degrees × 1000 (normal mode) or raw encoder values (debug mode).
+* **Positions Array (motor_pos[7])**: Positions 0-5 in millidegrees, gripper in actual steps from CAN position feedback.
+* **Velocities Array (motor_vel[7])**: Velocities 0-5 in millidegrees/sec, gripper is always 0.
 * **Error Flags**:
   * Bit 0: Pitch error (joint movement failure).
   * Bit 1: Z-axis error (limit collision detected).
+  * Bit 2: Gripper open loop (set when no CAN position feedback from the gripper is received).
 
 ---
 

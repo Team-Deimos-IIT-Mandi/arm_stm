@@ -531,10 +531,9 @@ void RobotCore_Init(void) {
 
     HAL_UART_Receive_DMA(&huart4, rx_buffer, RX_BUF_SIZE);
 
-    // CAN1 -> gripper node. We only transmit (the gripper never talks back),
-    // but bxCAN still needs a filter configured and activated before
-    // HAL_CAN_AddTxMessage will work. Filter bank 0 with a zero mask means
-    // "accept everything" into FIFO0 -- harmless since we never read it.
+    // Configure CAN1 RX filter to accept all incoming messages (including
+    // the gripper's ID_POSITION_FB packets) into FIFO0.
+    // Filter bank 0 with a zero mask means "accept everything".
     CAN_FilterTypeDef can_filter = {0};
     can_filter.FilterBank = 0;
     can_filter.FilterMode = CAN_FILTERMODE_IDMASK;
