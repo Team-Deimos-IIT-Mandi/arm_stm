@@ -111,6 +111,12 @@ constexpr float MAX_SLEW_RATE  = 40.0f;
 // Direction Signs (+1 or -1)
 constexpr int WRIST_MOTOR_A_SIGN = -1;
 constexpr int WRIST_MOTOR_B_SIGN = -1;
+
+// Gripper: a single "open/close" command drives two steppers on the CAN
+// node. Assumes a mirrored two-jaw gripper (steppers move opposite ways
+// to open/close together). Set to +1 instead if stepper2 isn't a mirrored
+// jaw (e.g. a second independent axis).
+constexpr int GRIPPER_JAW_B_SIGN = -1;
 //PID dead band
 constexpr float PID_DEADBAND = 10.0f;
 // Multi-turn wrap tracking constraints (Steps)

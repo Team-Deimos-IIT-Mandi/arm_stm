@@ -1,0 +1,27 @@
+main.c wasn't in the upload, so this is a reference snippet, not a diff against
+your real file. Merge it into your existing main.c / CubeMX-generated init.
+
+1) CubeMX side (regenerate, or hand-edit if you're not round-tripping the .ioc):
+   - Enable CAN1 in Connectivity. On the F407, that's either PA11(RX)/PA12(TX)
+     (no remap) or PB8(RX)/PB9(PWD) remapped -- pick whichever is free on your
+     board and matches your transceiver (e.g. TJA1050) wiring.
+   - Mode: Normal.
+   - Bit timing: set for 500 kbit/s to match the ESP32-S3 side's
+     TWAI_TIMING_CONFIG_500KBITS(). CubeMX's bit-timing calculator needs your
+     actual APB1 clock to get Prescaler/BS1/BS2 right -- I can't hand you
+     correct register values without knowing your clock tree, and a wrong
+     guess here is a silently-broken bus, not a compile error. Double-check
+     against your clock config before flashing.
+   - This generates `CAN_HandleTypeDef hcan1;` and `MX_CAN1_Init()` in main.c,
+     called from main() before the RTOS/scheduler starts.
+
+2) The generated MX_CAN1_Init() only sets up the peripheral handle -- it does
+   NOT configure a filter or call HAL_CAN_Start(). That part now happens
+   inside RobotCore_Init() (see the updated RobotCore.cpp), so you don't need
+   to add anything else here. Just make sure MX_CAN1_Init() runs before
+   RobotCore_Init() in main()'s init sequence -- same ordering constraint as
+   the existing UART4/I2C1/TIM1/TIM2 inits.
+
+3) Nothing else needed in main.c. CAN1 RX is deliberately unused (the gripper
+   node never transmits back), so there's no interrupt/callback to wire up
+   here beyond what RobotCore_Init() already does.

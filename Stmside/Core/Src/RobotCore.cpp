@@ -9,11 +9,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include "RobotConfig.h"
+#include "can.h"   // shared STM32<->ESP32-S3 gripper CAN protocol
 
 extern UART_HandleTypeDef huart4;
 extern I2C_HandleTypeDef hi2c1;
 extern TIM_HandleTypeDef htim1;
 extern TIM_HandleTypeDef htim2;
+extern CAN_HandleTypeDef hcan1;
 
 // =============================================================================
 //  UART DMA CACHE & PACKETS
@@ -42,6 +44,19 @@ uint32_t last_valid_cmd_time = 0;
 bool comms_ok = false;
 #define COMMS_TIMEOUT_MS 2000
 volatile bool system_initialized = false;
+
+// =============================================================================
+//  GRIPPER (CAN, absolute positioning with position feedback)
+//  Kept deliberately outside joints[]/enc_joints[]/joint_states[6]: those
+//  arrays and every loop over them (i<6) are built around encoder+PWM
+//  joints and stay untouched. The gripper is index ARM_GRIPPER_IDX (6) in
+//  the wire-protocol arrays only.
+// =============================================================================
+int32_t gripper_last_sent = 0;   // last absolute step target sent over CAN
+int32_t gripper_actual_m1 = 0;   // actual position received from ESP32 feedback
+int32_t gripper_actual_m2 = 0;   // actual position received from ESP32 feedback
+bool    gripper_fb_received = false; // true once we've gotten at least one CAN feedback
+bool    gripper_estop = false;
 
 
 typedef struct {
@@ -386,6 +401,37 @@ static inline void driveJointOrStop(int idx, float raw_output, float sign) {
                enc_joints[idx].dirPort, enc_joints[idx].dirPin, pwm);
 }
 
+// =============================================================================
+//  GRIPPER CAN TX
+// =============================================================================
+static bool CAN_SendFrame(uint32_t std_id, const uint8_t* data, uint8_t dlc) {
+    if (HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) == 0) {
+        // All 3 mailboxes full -- drop rather than block. A stale gripper
+        // command is recoverable next tick; stalling this task is not.
+        return false;
+    }
+    CAN_TxHeaderTypeDef tx_header = {0};
+    tx_header.StdId = std_id;
+    tx_header.IDE   = CAN_ID_STD;
+    tx_header.RTR   = CAN_RTR_DATA;
+    tx_header.DLC   = dlc;
+    uint32_t mailbox;
+    return HAL_CAN_AddTxMessage(&hcan1, &tx_header, (uint8_t*)data, &mailbox) == HAL_OK;
+}
+
+// Sends an absolute step target for both gripper steppers. jaw_target is
+// mirrored onto stepper2 per GRIPPER_JAW_B_SIGN (see RobotConfig.h).
+static bool Gripper_SendMotion(int16_t jaw_target) {
+    CanProtocol::MotionCommand cmd{ jaw_target, (int16_t)(jaw_target * GRIPPER_JAW_B_SIGN) };
+    uint8_t data[4];
+    CanProtocol::pack(cmd, data);
+    return CAN_SendFrame(CanProtocol::ID_MOTION_CMD, data, CanProtocol::MOTION_CMD_DLC);
+}
+
+static bool Gripper_SendEstop(bool set) {
+    return CAN_SendFrame(set ? CanProtocol::ID_ESTOP_SET : CanProtocol::ID_ESTOP_CLEAR, nullptr, 0);
+}
+
 void RecoverI2C(void) {
     HAL_I2C_DeInit(&hi2c1);
 
@@ -485,6 +531,23 @@ void RobotCore_Init(void) {
 
     HAL_UART_Receive_DMA(&huart4, rx_buffer, RX_BUF_SIZE);
 
+    // CAN1 -> gripper node. We only transmit (the gripper never talks back),
+    // but bxCAN still needs a filter configured and activated before
+    // HAL_CAN_AddTxMessage will work. Filter bank 0 with a zero mask means
+    // "accept everything" into FIFO0 -- harmless since we never read it.
+    CAN_FilterTypeDef can_filter = {0};
+    can_filter.FilterBank = 0;
+    can_filter.FilterMode = CAN_FILTERMODE_IDMASK;
+    can_filter.FilterScale = CAN_FILTERSCALE_32BIT;
+    can_filter.FilterIdHigh = 0x0000;
+    can_filter.FilterIdLow = 0x0000;
+    can_filter.FilterMaskIdHigh = 0x0000;
+    can_filter.FilterMaskIdLow = 0x0000;
+    can_filter.FilterFIFOAssignment = CAN_RX_FIFO0;
+    can_filter.FilterActivation = ENABLE;
+    HAL_CAN_ConfigFilter(&hcan1, &can_filter);
+    HAL_CAN_Start(&hcan1);
+
     current_fb.hdr[0] = 'F'; current_fb.hdr[1] = 'B';
     memset(current_fb.motor_vel, 0, sizeof(current_fb.motor_vel));
     current_fb.flags = 0;
@@ -500,6 +563,8 @@ void emergencyStopAll(void) {
         DriveMotor(enc_joints[i].htim, enc_joints[i].channel, enc_joints[i].dirPort, enc_joints[i].dirPin, 0);
         joint_states[i].pid.resetIntegral();
     }
+    gripper_estop = true;
+    Gripper_SendEstop(true);
 }
 
 // =============================================================================
@@ -554,6 +619,11 @@ void RobotCore_ROSTask(void) {
             pitch_frozen = false;
             joint_states[JOINT_M3].profile_vel = 0.0f;
             joint_states[JOINT_Z].profile_vel = 0.0f;
+
+            if (gripper_estop) {
+                gripper_estop = false;
+                Gripper_SendEstop(false);
+            }
 
             for (int i=0; i<6; i++) {
                 if (!joints[i].allowed) continue;
@@ -618,8 +688,23 @@ void RobotCore_ROSTask(void) {
             if (joint_states[JOINT_PITCH].target_pos > POS_MAX[JOINT_PITCH]) joint_states[JOINT_PITCH].target_pos = POS_MAX[JOINT_PITCH];
             joint_states[JOINT_ROLL].target_pos = wrapValue(rollDegToSteps((float)current_cmd.motor_cmd[JOINT_ROLL]/1000.0f));
             joint_states[JOINT_Z].target_pos = zaOutputDegToContSteps((float)current_cmd.motor_cmd[JOINT_Z]/1000.0f);
+
+            // Gripper: absolute step target over CAN. The ESP32 uses
+            // moveTo() so re-sending the same target is a harmless no-op.
+            // Dropped frames are self-correcting on the next tick.
+            if (!gripper_estop) {
+                int32_t new_target = current_cmd.motor_cmd[ARM_GRIPPER_IDX];
+                if (new_target > 32767) new_target = 32767;
+                if (new_target < -32768) new_target = -32768;
+                gripper_last_sent = new_target;
+                Gripper_SendMotion((int16_t)new_target);
+            }
         } else if (current_cmd.hdr[0] == 'R') {
             pitch_frozen = false;
+            if (gripper_estop) {
+                gripper_estop = false;
+                Gripper_SendEstop(false);
+            }
         } else if (current_cmd.hdr[0] == 'K') {
             int target_var = current_cmd.motor_cmd[0];
             float p = (float)current_cmd.motor_cmd[1] / 1000.0f;
@@ -779,6 +864,21 @@ void RobotCore_PIDTask(void) {
     }
 
 
+    // 4b. Poll CAN RX for gripper position feedback (ESP32 → STM32)
+    while (HAL_CAN_GetRxFifoFillLevel(&hcan1, CAN_RX_FIFO0) > 0) {
+        CAN_RxHeaderTypeDef rx_header;
+        uint8_t rx_data[8];
+        if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &rx_header, rx_data) == HAL_OK) {
+            if (rx_header.StdId == CanProtocol::ID_POSITION_FB &&
+                rx_header.DLC == CanProtocol::POSITION_FB_DLC) {
+                CanProtocol::PositionFeedback fb = CanProtocol::unpack(rx_data);
+                gripper_actual_m1 = fb.m1;
+                gripper_actual_m2 = fb.m2;
+                gripper_fb_received = true;
+            }
+        }
+    }
+
     // 5. Transmit Feedback
     if (current_cmd.hdr[0] == 'D' || current_cmd.hdr[0] == 'P') {
         current_fb.motor_pos[JOINT_M1] = (int32_t)debug_raw_encoders[JOINT_M1];
@@ -787,6 +887,7 @@ void RobotCore_PIDTask(void) {
         current_fb.motor_pos[JOINT_PITCH] = (int32_t)debug_raw_encoders[JOINT_PITCH];
         current_fb.motor_pos[JOINT_ROLL] = (int32_t)debug_raw_encoders[JOINT_ROLL];
         current_fb.motor_pos[JOINT_Z] = (int32_t)debug_raw_encoders[JOINT_Z];
+        current_fb.motor_pos[ARM_GRIPPER_IDX] = gripper_fb_received ? gripper_actual_m1 : gripper_last_sent;
         // In debug/PWM mode, velocities are zero
         memset(current_fb.motor_vel, 0, sizeof(current_fb.motor_vel));
     } else {
@@ -826,10 +927,17 @@ void RobotCore_PIDTask(void) {
         float fb_vel_z = stepsToZaOutputDeg(joint_states[JOINT_Z].current_pos - joint_states[JOINT_Z].fb_prev_pos) / DT;
         joint_states[JOINT_Z].fb_prev_pos = joint_states[JOINT_Z].current_pos;
         current_fb.motor_vel[JOINT_Z] = (int32_t)(fb_vel_z * 1000.0f);
+
+        // Gripper: report actual position from CAN feedback if available,
+        // otherwise fall back to commanded-target echo.
+        current_fb.motor_pos[ARM_GRIPPER_IDX] = gripper_fb_received ? gripper_actual_m1 : gripper_last_sent;
+        current_fb.motor_vel[ARM_GRIPPER_IDX] = 0;
     }
 
     current_fb.flags = 0;
     if (pitch_frozen) current_fb.flags |= ARM_FLAGS_PITCH_FROZEN;
+    // Only set open-loop flag if we haven't received real feedback yet
+    if (!gripper_fb_received) current_fb.flags |= ARM_FLAGS_GRIPPER_OPEN_LOOP;
     current_fb.version = ARM_PROTOCOL_VERSION;
     current_fb.crc = arm_crc16_ccitt((const uint8_t*)&current_fb, ARM_FB_CRC_LEN);
 
