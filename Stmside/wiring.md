@@ -11,8 +11,8 @@ All motors use a PWM pin for speed control and a standard GPIO pin for direction
 | **Motor 1 (M1)** | PE9 (TIM1_CH1) | PE7 |
 | **Motor 2 (M2)** | PE11 (TIM1_CH2) | PE8 |
 | **Motor 3 (M3)** | PE13 (TIM1_CH3) | PE10 |
-| **Pitch** | PE14 (TIM1_CH4) | PE12 |
-| **Roll** | PA1 (TIM2_CH2) | PE15 |
+| **Pitch** | PA1 (TIM2_CH2) | PE15 |
+| **Roll** | PE14 (TIM1_CH4) | PE12 |
 | **Z-Axis** | PA2 (TIM2_CH3) | PD0 |
 
 ## 2. Sensor Inputs

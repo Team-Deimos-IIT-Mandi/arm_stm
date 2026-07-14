@@ -45,7 +45,7 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-
+osSemaphoreId_t i2c_sem; // Binary semaphore: released by HAL_I2C_MemRxCpltCallback to wake pidTask
 /* USER CODE END Variables */
 /* Definitions for rosTask */
 osThreadId_t rosTaskHandle;
@@ -88,7 +88,8 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
-  /* add semaphores, ... */
+  /* Binary semaphore for I2C DMA reads: initial count = 0 (nothing ready yet) */
+  i2c_sem = osSemaphoreNew(1, 0, NULL);
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
@@ -148,11 +149,22 @@ void StartRosTask(void *argument)
 void StartPidTask(void *argument)
 {
   /* USER CODE BEGIN StartPidTask */
+  TickType_t xLastWakeTime;
+  const TickType_t xFrequency = 5; // 5ms period = 200Hz control loop
+
+  // Capture the current tick count before entering the loop so that
+  // vTaskDelayUntil has a well-defined starting reference.
+  xLastWakeTime = xTaskGetTickCount();
+
   /* Infinite loop */
   for(;;)
   {
     RobotCore_PIDTask();
-    osDelay(20);  /* 50Hz PID loop (dt = 0.02s) */
+
+    // Block until exactly 5ms has elapsed since xLastWakeTime.
+    // This absorbs any CPU-time variation in RobotCore_PIDTask() and
+    // guarantees a rock-solid 200Hz period regardless of execution time.
+    vTaskDelayUntil(&xLastWakeTime, xFrequency);
   }
   /* USER CODE END StartPidTask */
 }

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "RobotConfig.h"
+#include "ADRCController.h"
 
 extern UART_HandleTypeDef huart4;
 extern I2C_HandleTypeDef hi2c1;
@@ -36,7 +37,8 @@ void RobotCore_USB_Receive_Callback(uint8_t* buf, uint32_t len) {
 uint32_t rx_tail = 0;
 
 ArmCmdFrame       current_cmd;
-ArmFeedbackFrame  current_fb;
+ArmFeedbackFrame  current_fb;     // Working buffer — filled each PID cycle
+ArmFeedbackFrame  current_fb_tx;  // TX shadow buffer — DMA transmits from here
 
 uint32_t last_valid_cmd_time = 0;
 bool comms_ok = false;
@@ -79,6 +81,7 @@ public:
         deadzone_ = deadzone;
         integral_ = 0.0f;
         prev_pos_ = 0.0f;
+        filtered_pos_diff_ = 0.0f;
         output_ = 0.0f;
     }
 
@@ -113,7 +116,9 @@ public:
             if (is_wrap) {
                 pos_diff = wrapError(pos_diff);
             }
-            d_term = kd_ * (pos_diff / dt);
+            // Low-pass filter (Exponential Moving Average) to suppress high-frequency encoder noise
+            filtered_pos_diff_ = 0.20f * pos_diff + 0.80f * filtered_pos_diff_;
+            d_term = kd_ * (filtered_pos_diff_ / dt);
             prev_pos_ = pos;
         }
 
@@ -142,6 +147,7 @@ private:
     float deadzone_ = 0.0f;
     float integral_ = 0.0f;
     float prev_pos_ = 0.0f;
+    float filtered_pos_diff_ = 0.0f;
     float output_ = 0.0f;
 };
 // =============================================================================
@@ -159,18 +165,26 @@ typedef struct {
     int   wrap_count;
     int   prev_raw;
     float profile_vel;
+    bool  pos_initialized; // Prevents losing multi-turn tracking on I2C glitches
     PIDController pid;
+    ADRCController adrc;
 
     void updatePID(float dt);
+
+    // Returns the active controller's output based on JOINT_CTRL_MODE
+    float getActiveOutput() const {
+        if (JOINT_CTRL_MODE[index] == CTRL_ADRC) return adrc.getOutput();
+        return pid.getOutput();
+    }
 } JointState;
 
 JointState joint_states[6] = {
-    {JOINT_M1,    false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, {}},
-    {JOINT_M2,    false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, {}},
-    {JOINT_M3,    false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, {}},
-    {JOINT_PITCH, false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, {}},
-    {JOINT_ROLL,  false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, {}},
-    {JOINT_Z,     false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, {}}
+    {JOINT_M1,    false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, false, {}},
+    {JOINT_M2,    false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, false, {}},
+    {JOINT_M3,    false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, false, {}},
+    {JOINT_PITCH, false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, false, {}},
+    {JOINT_ROLL,  false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, false, {}},
+    {JOINT_Z,     false, 0.0f, 0.0f, 0.0f, 0.0f, 0, false, 0, 0, 0.0f, false, {}}
 };
 
 struct ProfileParams {
@@ -187,7 +201,7 @@ struct SoftLimitParams {
 };
 
 const ProfileParams M3_PROFILE = { M3_PROF_MAX_VEL, M3_PROF_MAX_ACCEL, M3_CONT_LIMIT };
-const ProfileParams ZA_PROFILE = { ZA_PROF_MAX_VEL, ZA_PROF_MAX_ACCEL, ZA_CONT_LIMIT };
+ProfileParams ZA_PROFILE = { ZA_PROF_MAX_VEL * 0.30f, ZA_PROF_MAX_ACCEL * 0.30f, ZA_CONT_LIMIT };
 
 const SoftLimitParams M3_LIMITS = {
     M3_CONT_LIMIT,
@@ -264,30 +278,35 @@ void JointState::updatePID(float dt) {
     if (!enabled) {
         pid.resetIntegral();
         pid.setOutput(0.0f);
+        adrc.resetState();
+        adrc.setOutput(0.0f);
         return;
     }
 
     bool is_wrap = (index == JOINT_ROLL);
 
-    float output = pid.update(commanded_pos, current_pos, dt, sensor_read_ok, is_wrap);
+    float output;
+    if (JOINT_CTRL_MODE[index] == CTRL_ADRC) {
+        output = adrc.update(commanded_pos, current_pos, dt, sensor_read_ok, is_wrap);
+    } else {
+        output = pid.update(commanded_pos, current_pos, dt, sensor_read_ok, is_wrap);
+    }
 
     // Joint-specific custom overrides
     if (index == JOINT_M3) {
         bool reset_int = false;
         output = applySoftLimits(current_pos, output, &M3_LIMITS, &reset_int);
         if (reset_int) pid.resetIntegral();
-        pid.setOutput(output);
-    }
-    else if (index == JOINT_Z) {
-        bool reset_int = false;
-        output = applySoftLimits(current_pos, output, &ZA_LIMITS, &reset_int);
-        if (reset_int) pid.resetIntegral();
-        pid.setOutput(output);
+        if (JOINT_CTRL_MODE[index] == CTRL_ADRC)
+            adrc.setOutput(output);
+        else
+            pid.setOutput(output);
     }
 }
 
 int debug_raw_encoders[6] = {0};
 bool pitch_frozen = false;
+float z_speed_scaler = 0.30f;
 
 // =============================================================================
 //  HELPER MATH
@@ -322,7 +341,8 @@ float m3OutputDegToContSteps(float output_deg) {
 }
 float zaOutputDegToContSteps(float output_deg) {
     output_deg = (output_deg > joints[JOINT_Z].deg_max) ? joints[JOINT_Z].deg_max : (output_deg < -joints[JOINT_Z].deg_max) ? -joints[JOINT_Z].deg_max : output_deg;
-    return motorDegToSteps(zaOutputToMotorDeg(output_deg));
+    // Simple linear: gear_ratio compensates for mechanical ratio between encoder and output
+    return (output_deg * joints[JOINT_Z].gear_ratio / DEG_PER_REV) * ENC_RESOLUTION_STEPS;
 }
 float stepsToMotorDeg(float steps) { return (steps / ENC_RESOLUTION_STEPS) * DEG_PER_REV; }
 float motorDegToOutput(float motor_deg)   { return motor_deg / joints[JOINT_M3].gear_ratio; }
@@ -335,7 +355,8 @@ float stepsToM3OutputDeg(float steps) {
     return motorDegToOutput(stepsToMotorDeg(steps));
 }
 float stepsToZaOutputDeg(float steps) {
-    return zaMotorDegToOutput(stepsToMotorDeg(steps));
+    // Simple linear: divide by gear_ratio to convert encoder degrees to output degrees
+    return (steps / ENC_RESOLUTION_STEPS) * DEG_PER_REV / joints[JOINT_Z].gear_ratio;
 }
 float stepsToLinearDeg(int idx, float steps) {
     if (idx == JOINT_M1 || idx == JOINT_M2) {
@@ -431,6 +452,37 @@ int readEncoderRaw(int joint) {
 }
 
 int readEncoder(int joint) {
+    if (joint == JOINT_Z || joint == JOINT_M3) {
+        int raw = readEncoderRaw(joint);
+        debug_raw_encoders[joint] = raw;
+        if (raw == -1) return -1;
+        
+        static bool z_initialized = false;
+        static bool m3_initialized = false;
+        bool* initialized = (joint == JOINT_Z) ? &z_initialized : &m3_initialized;
+        
+        if (!*initialized) {
+            joint_states[joint].prev_raw = raw;
+            if (raw > ENC_HALF_SCALE_INT) {
+                joint_states[joint].wrap_count = -1;
+            } else {
+                joint_states[joint].wrap_count = 0;
+            }
+            *initialized = true;
+        }
+        
+        int delta = raw - joint_states[joint].prev_raw;
+        if (delta > ENC_HALF_SCALE_INT) joint_states[joint].wrap_count--;
+        else if (delta < -ENC_HALF_SCALE_INT) joint_states[joint].wrap_count++;
+        joint_states[joint].prev_raw = raw;
+        
+        int corrected = joint_states[joint].wrap_count * ENC_RESOLUTION_STEPS_INT + raw - joints[joint].home_offset;
+        if (joints[joint].sensor_sign == -1) {
+            corrected = -corrected;
+        }
+        return corrected;
+    }
+
     int raw = readEncoderRaw(joint);
     debug_raw_encoders[joint] = raw;
     if (raw == -1) return -1;
@@ -466,8 +518,8 @@ void RobotCore_Init(void) {
     enc_joints[JOINT_M1]    = (I2CJoint){&htim1, TIM_CHANNEL_1, GPIOE, GPIO_PIN_7};  // M1
     enc_joints[JOINT_M2]    = (I2CJoint){&htim1, TIM_CHANNEL_2, GPIOE, GPIO_PIN_8};  // M2
     enc_joints[JOINT_M3]    = (I2CJoint){&htim1, TIM_CHANNEL_3, GPIOE, GPIO_PIN_10}; // M3
-    enc_joints[JOINT_PITCH] = (I2CJoint){&htim1, TIM_CHANNEL_4, GPIOE, GPIO_PIN_12}; // Pitch
-    enc_joints[JOINT_ROLL]  = (I2CJoint){&htim2, TIM_CHANNEL_2, GPIOE, GPIO_PIN_15}; // Roll
+    enc_joints[JOINT_PITCH] = (I2CJoint){&htim2, TIM_CHANNEL_2, GPIOE, GPIO_PIN_15}; // Pitch
+    enc_joints[JOINT_ROLL]  = (I2CJoint){&htim1, TIM_CHANNEL_4, GPIOE, GPIO_PIN_12}; // Roll
     enc_joints[JOINT_Z]     = (I2CJoint){&htim2, TIM_CHANNEL_3, GPIOD, GPIO_PIN_0};  // Z
 
     // Start PWM Timers for all 6 channels
@@ -479,8 +531,10 @@ void RobotCore_Init(void) {
     HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
 
     for (int i = 0; i < 6; i++) {
-        float max_out = (i == JOINT_Z) ? ZA_PID_OUTPUT_MAX : PID_OUTPUT_MAX;
-        joint_states[i].pid.init(Kp_enc[i], Ki_enc[i], Kd_enc[i], max_out, INTEGRAL_MAX, ERROR_DEADZONE);
+        joint_states[i].pid.init(Kp_enc[i], Ki_enc[i], Kd_enc[i], PID_OUTPUT_MAX, INTEGRAL_MAX, ERROR_DEADZONE);
+        if (JOINT_CTRL_MODE[i] == CTRL_ADRC) {
+            joint_states[i].adrc.init(ADRC_b0[i], ADRC_wo[i], ADRC_wc[i], PID_OUTPUT_MAX, ERROR_DEADZONE);
+        }
     }
 
     HAL_UART_Receive_DMA(&huart4, rx_buffer, RX_BUF_SIZE);
@@ -499,6 +553,7 @@ void emergencyStopAll(void) {
         joint_states[i].enabled = false;
         DriveMotor(enc_joints[i].htim, enc_joints[i].channel, enc_joints[i].dirPort, enc_joints[i].dirPin, 0);
         joint_states[i].pid.resetIntegral();
+        joint_states[i].adrc.resetState();
     }
 }
 
@@ -566,25 +621,17 @@ void RobotCore_ROSTask(void) {
                     joint_states[i].target_pos = val;
                     joint_states[i].pid.setPrevPos(val);
                     joint_states[i].pid.resetIntegral();
-                    
-                    if (i == JOINT_M3) { // M3
-                        int v2 = readEncoder(JOINT_M3);
-                        if(v2 != -1) {
-                            joint_states[JOINT_M3].prev_raw = v2;
-                            if (v2 > ENC_HALF_SCALE_INT) { joint_states[JOINT_M3].wrap_count = -1; } else { joint_states[JOINT_M3].wrap_count = 0; }
-                            joint_states[JOINT_M3].current_pos = (float)(joint_states[JOINT_M3].wrap_count * ENC_RESOLUTION_STEPS_INT) + (float)v2;
-                        }
-                        joint_states[JOINT_M3].commanded_pos = joint_states[JOINT_M3].current_pos;
-                        joint_states[JOINT_M3].fb_prev_pos = joint_states[JOINT_M3].current_pos;
-                        joint_states[JOINT_M3].target_pos = joint_states[JOINT_M3].current_pos;
-                        joint_states[JOINT_M3].pid.setPrevPos(joint_states[JOINT_M3].current_pos);
-                        joint_states[JOINT_M3].pid.resetIntegral();
-                    }
-                    if (i == JOINT_Z) { // Z
-                        int v5 = readEncoder(JOINT_Z);
+                    joint_states[i].adrc.setPrevPos(val);
+                    joint_states[i].adrc.resetState();
+                    // M3 and Z are initialized cleanly by readEncoder()
+                    if (i == JOINT_Z && joints[JOINT_Z].kind == J_ENC_CONT) { // Z fallback if somehow still J_ENC_CONT
+                        int v5 = readEncoderRaw(JOINT_Z);
                         if(v5 != -1) {
+                            if (!joint_states[JOINT_Z].pos_initialized) {
+                                if (v5 > ENC_HALF_SCALE_INT) { joint_states[JOINT_Z].wrap_count = -1; } else { joint_states[JOINT_Z].wrap_count = 0; }
+                                joint_states[JOINT_Z].pos_initialized = true;
+                            }
                             joint_states[JOINT_Z].prev_raw = v5;
-                            if (v5 > ENC_HALF_SCALE_INT) { joint_states[JOINT_Z].wrap_count = -1; } else { joint_states[JOINT_Z].wrap_count = 0; }
                             joint_states[JOINT_Z].current_pos = (float)(joint_states[JOINT_Z].wrap_count * ENC_RESOLUTION_STEPS_INT) + (float)v5;
                         }
                         joint_states[JOINT_Z].commanded_pos = joint_states[JOINT_Z].current_pos;
@@ -592,6 +639,7 @@ void RobotCore_ROSTask(void) {
                         joint_states[JOINT_Z].target_pos = joint_states[JOINT_Z].current_pos;
                         joint_states[JOINT_Z].pid.setPrevPos(joint_states[JOINT_Z].current_pos);
                         joint_states[JOINT_Z].pid.resetIntegral();
+                        joint_states[JOINT_Z].adrc.setPrevPos(joint_states[JOINT_Z].current_pos);
                     }
                 }
             }
@@ -628,7 +676,18 @@ void RobotCore_ROSTask(void) {
             
             // target_var direct maps to encoder joints 0-5
             if (target_var >= 0 && target_var < 6) {
-                joint_states[target_var].pid.setGains(p, ki_val, d);
+                if (JOINT_CTRL_MODE[target_var] == CTRL_ADRC) {
+                    // Repurpose KT fields: p=b0, ki=wo, d=wc for ADRC live tuning
+                    joint_states[target_var].adrc.init(p, ki_val, d, PID_OUTPUT_MAX, ERROR_DEADZONE);
+                } else {
+                    joint_states[target_var].pid.setGains(p, ki_val, d);
+                }
+            } else if (target_var == 10) {
+                z_speed_scaler = p;
+                if (z_speed_scaler < 0.05f) z_speed_scaler = 0.05f;
+                if (z_speed_scaler > 1.0f) z_speed_scaler = 1.0f;
+                ZA_PROFILE.max_vel = ZA_PROF_MAX_VEL * z_speed_scaler;
+                ZA_PROFILE.max_accel = ZA_PROF_MAX_ACCEL * z_speed_scaler;
             }
         }
     }
@@ -646,7 +705,8 @@ void RobotCore_PIDTask(void) {
     if (!system_initialized) {
         return;
     }
-    const float dt = 0.02f;
+    // dt must match the FreeRTOS task period: 5ms = 0.005s for 200Hz
+    const float dt = 0.005f;
 
     // 1. Read Encoders (unified loop)
     for (int i = 0; i < 6; i++) {
@@ -672,15 +732,21 @@ void RobotCore_PIDTask(void) {
             joint_states[i].target_pos = raw;
             joint_states[i].pid.setPrevPos(raw);
             joint_states[i].pid.resetIntegral();
-            
+            joint_states[i].adrc.setPrevPos(raw);
             if (joints[i].kind == J_ENC_CONT) {
+                if (!joint_states[i].pos_initialized) {
+                    if (raw > ENC_HALF_SCALE_INT) { joint_states[i].wrap_count = -1; } else { joint_states[i].wrap_count = 0; }
+                    joint_states[i].pos_initialized = true;
+                }
+                // Always sync prev_raw on re-enable so we don't get a fake wrap from the blackout duration
                 joint_states[i].prev_raw = raw;
-                if (raw > ENC_HALF_SCALE_INT) { joint_states[i].wrap_count = -1; } else { joint_states[i].wrap_count = 0; }
+                
                 joint_states[i].current_pos = (float)(joint_states[i].wrap_count * ENC_RESOLUTION_STEPS_INT) + (float)raw;
                 joint_states[i].commanded_pos = joint_states[i].current_pos;
                 joint_states[i].fb_prev_pos = joint_states[i].current_pos;
                 joint_states[i].target_pos = joint_states[i].current_pos;
                 joint_states[i].pid.setPrevPos(joint_states[i].current_pos);
+                joint_states[i].adrc.setPrevPos(joint_states[i].current_pos);
             }
         }
 
@@ -722,7 +788,7 @@ void RobotCore_PIDTask(void) {
     }
 
     // 4. Drive Motors
-    if (current_cmd.hdr[0] == 'P') {
+    if (current_cmd.hdr[0] == 'P' && comms_ok) {
         // Direct open-loop PWM override for diagnostics (bypasses PID constraints)
         DriveMotor(enc_joints[JOINT_M1].htim, enc_joints[JOINT_M1].channel, enc_joints[JOINT_M1].dirPort, enc_joints[JOINT_M1].dirPin, current_cmd.motor_cmd[JOINT_M1]);
         DriveMotor(enc_joints[JOINT_M2].htim, enc_joints[JOINT_M2].channel, enc_joints[JOINT_M2].dirPort, enc_joints[JOINT_M2].dirPin, current_cmd.motor_cmd[JOINT_M2]);
@@ -730,18 +796,18 @@ void RobotCore_PIDTask(void) {
         DriveMotor(enc_joints[JOINT_PITCH].htim, enc_joints[JOINT_PITCH].channel, enc_joints[JOINT_PITCH].dirPort, enc_joints[JOINT_PITCH].dirPin, (int)(current_cmd.motor_cmd[JOINT_PITCH] * WRIST_MOTOR_A_SIGN));
         DriveMotor(enc_joints[JOINT_ROLL].htim, enc_joints[JOINT_ROLL].channel, enc_joints[JOINT_ROLL].dirPort, enc_joints[JOINT_ROLL].dirPin, (int)(current_cmd.motor_cmd[JOINT_ROLL] * WRIST_MOTOR_B_SIGN));
         DriveMotor(enc_joints[JOINT_Z].htim, enc_joints[JOINT_Z].channel, enc_joints[JOINT_Z].dirPort, enc_joints[JOINT_Z].dirPin, current_cmd.motor_cmd[JOINT_Z]);
-    } else {
+    } else if (current_cmd.hdr[0] == 'S' && comms_ok) {
         // Simple direct motors
-        driveJointOrStop(JOINT_M1, joint_states[JOINT_M1].pid.getOutput(), joints[JOINT_M1].motor_sign);
-        driveJointOrStop(JOINT_M2, joint_states[JOINT_M2].pid.getOutput(), joints[JOINT_M2].motor_sign);
-        driveJointOrStop(JOINT_M3, joint_states[JOINT_M3].pid.getOutput(), joints[JOINT_M3].motor_sign);
-        driveJointOrStop(JOINT_Z, joint_states[JOINT_Z].pid.getOutput(), joints[JOINT_Z].motor_sign);
+        driveJointOrStop(JOINT_M1, joint_states[JOINT_M1].getActiveOutput(), joints[JOINT_M1].motor_sign);
+        driveJointOrStop(JOINT_M2, joint_states[JOINT_M2].getActiveOutput(), joints[JOINT_M2].motor_sign);
+        driveJointOrStop(JOINT_M3, joint_states[JOINT_M3].getActiveOutput(), joints[JOINT_M3].motor_sign);
+        driveJointOrStop(JOINT_Z, joint_states[JOINT_Z].getActiveOutput(), joints[JOINT_Z].motor_sign);
         // Wrist Coupling (Pitch/Roll)
         bool pitch_active = joint_states[JOINT_PITCH].enabled && joint_states[JOINT_PITCH].sensor_read_ok;
         bool roll_active  = joint_states[JOINT_ROLL].enabled && joint_states[JOINT_ROLL].sensor_read_ok;
         if (pitch_active || roll_active) {
-            float pitch_cmd = pitch_active ? (joint_states[JOINT_PITCH].pid.getOutput() * joints[JOINT_PITCH].motor_sign) : 0.0f;
-
+            float pitch_cmd = pitch_active ? (joint_states[JOINT_PITCH].getActiveOutput() * joints[JOINT_PITCH].motor_sign) : 0.0f;
+ 
             if (pitch_active) {
                 int pitch_raw = debug_raw_encoders[JOINT_PITCH];
                 bool is_in_deadzone = false;
@@ -756,16 +822,17 @@ void RobotCore_PIDTask(void) {
                     pitch_cmd = 0;
                 }
             }
-
-            if (pitch_active && !pitch_frozen) {
+ 
+            if (pitch_active) {
                 if (joint_states[JOINT_PITCH].current_pos < (POS_MIN[JOINT_PITCH] - PITCH_FREEZE_TOLERANCE) ||
                     joint_states[JOINT_PITCH].current_pos > (POS_MAX[JOINT_PITCH] + PITCH_FREEZE_TOLERANCE)) {
                     pitch_frozen = true;
-                    pitch_cmd = 0;
+                } else {
+                    pitch_frozen = false;
                 }
             }
             if (pitch_frozen) pitch_cmd = 0;
-            float roll_cmd  = roll_active  ? (joint_states[JOINT_ROLL].pid.getOutput() * joints[JOINT_ROLL].motor_sign) : 0.0f;
+            float roll_cmd  = roll_active  ? (joint_states[JOINT_ROLL].getActiveOutput() * joints[JOINT_ROLL].motor_sign) : 0.0f;
             float mA = +roll_cmd + pitch_cmd;
             float mB = roll_cmd - pitch_cmd;
             float max_val = fmaxf(fabsf(mA), fabsf(mB));
@@ -775,6 +842,10 @@ void RobotCore_PIDTask(void) {
         } else {
             DriveMotor(enc_joints[JOINT_PITCH].htim, enc_joints[JOINT_PITCH].channel, enc_joints[JOINT_PITCH].dirPort, enc_joints[JOINT_PITCH].dirPin, 0);
             DriveMotor(enc_joints[JOINT_ROLL].htim, enc_joints[JOINT_ROLL].channel, enc_joints[JOINT_ROLL].dirPort, enc_joints[JOINT_ROLL].dirPin, 0);
+        }   } else {
+        // Safe state: Disable all 6 motor outputs if not explicitly in S/P mode or if comms timed out
+        for (int i = 0; i < 6; i++) {
+            DriveMotor(enc_joints[i].htim, enc_joints[i].channel, enc_joints[i].dirPort, enc_joints[i].dirPin, 0);
         }
     }
 
@@ -803,7 +874,7 @@ void RobotCore_PIDTask(void) {
         current_fb.motor_pos[JOINT_ROLL] = (int32_t)(stepsToRollDeg(joint_states[JOINT_ROLL].current_pos) * 1000.0f);
         current_fb.motor_pos[JOINT_Z] = (int32_t)(stepsToZaOutputDeg(joint_states[JOINT_Z].current_pos) * 1000.0f);
 
-        const float DT = 0.02f;
+        const float DT = dt; // Matches the task period (0.005s at 200Hz)
 
         current_fb.motor_vel[JOINT_M1] = (int32_t)(joints[JOINT_M1].output_sign * (stepsToLinearDegDelta(JOINT_M1, joint_states[JOINT_M1].current_pos - joint_states[JOINT_M1].fb_prev_pos) / DT) * 1000.0f);
         joint_states[JOINT_M1].fb_prev_pos = joint_states[JOINT_M1].current_pos;
@@ -833,6 +904,15 @@ void RobotCore_PIDTask(void) {
     current_fb.version = ARM_PROTOCOL_VERSION;
     current_fb.crc = arm_crc16_ccitt((const uint8_t*)&current_fb, ARM_FB_CRC_LEN);
 
-    HAL_UART_Transmit(&huart4, (uint8_t*)&current_fb, sizeof(ArmFeedbackFrame), 10);
+    // --- Non-blocking DMA TX with double-buffer ---
+    // Copy the finished frame into the dedicated TX shadow buffer only if the
+    // previous DMA transfer is complete. This guarantees the DMA hardware never
+    // reads from a buffer we are simultaneously writing to.
+    if (HAL_UART_GetState(&huart4) == HAL_UART_STATE_READY) {
+        memcpy(&current_fb_tx, &current_fb, sizeof(ArmFeedbackFrame));
+        HAL_UART_Transmit_DMA(&huart4, (uint8_t*)&current_fb_tx, sizeof(ArmFeedbackFrame));
+    }
+    // USB CDC: CDC_Transmit_FS has its own internal buffer management, so
+    // transmitting directly from current_fb is safe here.
     CDC_Transmit_FS((uint8_t*)&current_fb, sizeof(ArmFeedbackFrame));
 }
